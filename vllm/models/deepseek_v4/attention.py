@@ -223,12 +223,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         assert self.n_heads % tp_size == 0
         self.n_local_heads = self.n_heads // tp_size
         self.q_lora_rank = config.q_lora_rank
-        self.o_lora_rank = config.o_lora_rank
         self.head_dim = config.head_dim
         self.rope_head_dim = config.qk_rope_head_dim
         self.nope_head_dim = self.head_dim - self.rope_head_dim
-        self.n_groups = config.o_groups
-        self.n_local_groups = self.n_groups // tp_size
         self.window_size = config.sliding_window
         # Vision variant: image spans are visible bidirectionally, widening
         # prefill SWA index rows by up to max_image_tokens columns.
@@ -253,45 +250,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # Sink padded to the same head count, initialized to -inf (no sink
         # effect). Weight loading fills the first n_local_heads slots.
         self.attn_sink = make_attention_sink(self.padded_heads, torch.float32)
-
-        self.fused_wqa_wkv = MergedColumnParallelLinear(
-            self.hidden_size,
-            [self.q_lora_rank, self.head_dim],
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.fused_wqa_wkv",
-            disable_tp=True,  # fused ReplicatedLinear
-        )
-        self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
-        self.wq_b = ColumnParallelLinear(
-            self.q_lora_rank,
-            self.n_heads * self.head_dim,
-            bias=False,
-            quant_config=quant_config,
-            return_bias=False,
-            prefix=f"{prefix}.wq_b",
-        )
-
-        self.kv_norm = RMSNorm(self.head_dim, self.eps)
-        self.wo_a = DeepseekV4GroupedWoA(
-            self.n_heads * self.head_dim // self.n_groups,
-            self.n_groups * self.o_lora_rank,
-            n_groups=self.n_groups,
-            bias=False,
-            quant_config=quant_config,
-            return_bias=False,
-            prefix=f"{prefix}.wo_a",
-        )
-        self.wo_a.is_bmm = True
-        self.wo_a.bmm_batch_size = self.n_local_groups
-        self.wo_b = RowParallelLinear(
-            self.n_groups * self.o_lora_rank,
-            self.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            return_bias=False,
-            prefix=f"{prefix}.wo_b",
-        )
 
         # Initialize rotary embedding before the indexer/compressor consume it.
         self.rotary_emb = build_deepseek_v4_rope(
@@ -431,16 +389,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
             from vllm.utils.import_utils import has_cutedsl
 
-            _FUSED_Q_KV_RMSNORM_KERNEL.register_warmup()
-
             backend_name = self.backend_cls.get_name()
             if current_platform.is_cuda():
-                from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (  # noqa: E501
-                    _FUSED_INV_ROPE_FP8_QUANT_KERNEL,
-                )
-
-                _FUSED_INV_ROPE_FP8_QUANT_KERNEL.register_warmup()
-
                 if self.compress_ratio == 128:
                     from vllm.models.deepseek_v4.sparse_mla import (
                         _BUILD_C128A_TOPK_METADATA_KERNEL,
@@ -471,6 +421,68 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
                     _COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS_KERNEL.register_warmup()
                     _BUILD_FLASHINFER_MIXED_SPARSE_INDICES_KERNEL.register_warmup()
+
+        self._init_projections(vllm_config, prefix)
+
+    def _init_projections(self, vllm_config: VllmConfig, prefix: str) -> None:
+        """Create what turns hidden states into Q and KV, and attention into the output.
+
+        The Transformers backend overrides this, since its model has its own. Nothing
+        else in `__init__`, `forward_mqa` or the caches may depend on it.
+        """
+        config = vllm_config.model_config.hf_config
+        quant_config = vllm_config.quant_config
+        self.o_lora_rank = config.o_lora_rank
+        self.n_groups = config.o_groups
+        self.n_local_groups = self.n_groups // get_tensor_model_parallel_world_size()
+
+        self.fused_wqa_wkv = MergedColumnParallelLinear(
+            self.hidden_size,
+            [self.q_lora_rank, self.head_dim],
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.fused_wqa_wkv",
+            disable_tp=True,  # fused ReplicatedLinear
+        )
+        self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
+        self.wq_b = ColumnParallelLinear(
+            self.q_lora_rank,
+            self.n_heads * self.head_dim,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wq_b",
+        )
+
+        self.kv_norm = RMSNorm(self.head_dim, self.eps)
+        self.wo_a = DeepseekV4GroupedWoA(
+            self.n_heads * self.head_dim // self.n_groups,
+            self.n_groups * self.o_lora_rank,
+            n_groups=self.n_groups,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wo_a",
+        )
+        self.wo_a.is_bmm = True
+        self.wo_a.bmm_batch_size = self.n_local_groups
+        self.wo_b = RowParallelLinear(
+            self.n_groups * self.o_lora_rank,
+            self.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wo_b",
+        )
+
+        if vllm_config.kernel_config.enable_jit_warmup:
+            _FUSED_Q_KV_RMSNORM_KERNEL.register_warmup()
+            if current_platform.is_cuda():
+                from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (  # noqa: E501
+                    _FUSED_INV_ROPE_FP8_QUANT_KERNEL,
+                )
+
+                _FUSED_INV_ROPE_FP8_QUANT_KERNEL.register_warmup()
 
     def forward(
         self,

@@ -244,8 +244,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
             return rope_quant_attn_out(num_tokens, hidden_states.device)
         return super()._alloc_attn_out(num_tokens, hidden_states)
 
-    def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
-        super().__init__(vllm_config, *args, **kwargs)
+    def _init_projections(self, vllm_config: VllmConfig, prefix: str) -> None:
+        super()._init_projections(vllm_config, prefix)
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
         # RopeQuant derives each query's RoPE position as seq_len - q_len + i,
         # which matches `positions` for DSpark's non-causal draft block too,
@@ -261,6 +261,9 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
             )
         else:
             logger.debug_once("FLASHINFER_MLA_SPARSE_DSV4 RopeQuant off: %s", reason)
+
+    def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
+        super().__init__(vllm_config, *args, **kwargs)
         # Per-tensor FP8 scale buffers + precomputed scalar BMM scales. Only the
         # per-tensor FP8 cache path consumes these; bf16 reads ``self.scale``.
         if self.kv_cache_torch_dtype != torch.float8_e4m3fn:
