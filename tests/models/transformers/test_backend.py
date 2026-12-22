@@ -30,6 +30,10 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4GroupedLinear
 
 from vllm.config import (
+    AttentionConfig,
+    CacheConfig,
+    CompilationConfig,
+    KernelConfig,
     KVTransferConfig,
     ModelConfig,
     ParallelConfig,
@@ -66,8 +70,16 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
+from vllm.model_executor.models.transformers.compressed_attention import (
+    CompressedAttention,
+    get_compressed_attn_cls,
+)
 from vllm.model_executor.models.transformers.fuser import get_fuser, get_fusers
-from vllm.model_executor.models.transformers.fusers import AttentionFuser, MLAFuser
+from vllm.model_executor.models.transformers.fusers import (
+    AttentionFuser,
+    KVCompressor,
+    MLAFuser,
+)
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
 from vllm.model_executor.models.transformers.fx_utils import trace
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
@@ -91,8 +103,8 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
-from vllm.models.deepseek_v4.attention import CompressedAttention
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
@@ -1253,7 +1265,7 @@ class RecordedIndexer(nn.Module):
 class RecordedCompressedAttention(CompressedAttention):
     """Records what the backend builds and calls it with."""
 
-    get_padded_num_q_heads = forward_mqa = None
+    get_padded_num_q_heads = forward_mqa = _o_proj = None
 
     def __init__(self, vllm_config, prefix, scale, topk_indices_buffer):
         nn.Module.__init__(self)
@@ -1297,7 +1309,7 @@ def compressed_backend(monkeypatch) -> Base:
     )
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
-        "vllm.models.deepseek_v4.nvidia.compressed_attention.select_compressed_attn_cls",
+        "vllm.model_executor.models.transformers.base.get_compressed_attn_cls",
         lambda vllm_config: RecordedCompressedAttention,
     )
 
@@ -1401,8 +1413,55 @@ def test_compressed_attention_loads_the_compressor_weights(compressed_backend):
         assert compressed_backend.quant_config.is_layer_excluded(name)
 
 
+@pytest.mark.parametrize(
+    "layer_type",
+    [
+        "sliding_attention",
+        "heavily_compressed_attention",
+        "compressed_sparse_attention",
+    ],
+)
+def test_compressed_attention_leaves_no_weight_unloaded(
+    monkeypatch, dist_init, layer_type
+):
+    """A weight that native DeepSeek-V4's caches gain has to come from the Transformers
+    model too. A quantized checkpoint loads without a check for missing weights."""
+    monkeypatch.setattr(
+        current_platform, "get_device_capability", lambda *_: DeviceCapability(9, 0)
+    )
+    monkeypatch.setattr(torch.cuda, "Event", lambda: None)
+    config = AutoConfig.for_model(
+        "deepseek_v4", num_hidden_layers=1, layer_types=[layer_type], hidden_size=64
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=config, max_model_len=512),
+        cache_config=CacheConfig(block_size=256),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=1),
+        compilation_config=CompilationConfig(custom_ops=["none"]),
+        attention_config=AttentionConfig(sparse_mla_prefill_workspace_factor=2),
+        kernel_config=KernelConfig(enable_jit_warmup=False),
+        parallel_config=ParallelConfig(),
+        quant_config=None,
+        lora_config=None,
+        kv_transfer_config=None,
+        speculative_config=None,
+    )
+    attn_cls = get_compressed_attn_cls(vllm_config)
+    with set_current_vllm_config(vllm_config), torch.device("meta"):
+        attn = attn_cls(vllm_config, "model.layers.0.self_attn.attn")
+
+    loaded = {attn.attn_sink}
+    if attn.compressor is not None:
+        compressor = KVCompressor()
+        compressor.bind(attn)
+        loaded |= set(compressor.parameters())
+    assert set(attn.parameters()) == loaded
+
+
 class EchoCompressedAttention(CompressedAttention):
     """Attention of 2 local heads that returns its queries."""
+
+    _o_proj = None
 
     def __init__(self, kv_cache_dtype: torch.dtype, padded_heads: int):
         nn.Module.__init__(self)
@@ -1441,7 +1500,9 @@ def test_attend_caches_the_kv_and_pads_the_queries(
     swa_metadata = SimpleNamespace(slot_mapping="slots", block_size=16)
     context = SimpleNamespace(attn_metadata={"swa": swa_metadata})
     monkeypatch.setattr(
-        "vllm.models.deepseek_v4.attention.get_forward_context", lambda: context
+        "vllm.model_executor.models.transformers.compressed_attention"
+        ".get_forward_context",
+        lambda: context,
     )
     attn = EchoCompressedAttention(kv_cache_dtype, padded_heads)
     q = torch.randint(-8, 8, (2, 3, 8)).to(torch.bfloat16).transpose(0, 1)

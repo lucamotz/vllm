@@ -14,7 +14,9 @@ from vllm.model_executor.models.utils import ShardId, maybe_prefix
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.models.deepseek_v4.attention import CompressedAttention
+    from vllm.model_executor.models.transformers.compressed_attention import (
+        CompressedAttention,
+    )
 
 
 class KVCompressor(nn.Module):

@@ -24,6 +24,9 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.models.transformers.base import VLLM_ATTN_ATTR
 from vllm.model_executor.models.transformers.causal import CausalMixin
+from vllm.model_executor.models.transformers.compressed_attention import (
+    CompressedAttention,
+)
 from vllm.model_executor.models.transformers.legacy import LegacyMixin
 from vllm.model_executor.models.transformers.moe import MoEMixin
 from vllm.model_executor.models.transformers.mtp import MTPMixin
@@ -40,7 +43,6 @@ from vllm.model_executor.models.transformers.pooling import (
 from vllm.model_executor.models.transformers.transcription import (
     TranscriptionMixin,
 )
-from vllm.models.deepseek_v4.attention import CompressedAttention
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 if TYPE_CHECKING:

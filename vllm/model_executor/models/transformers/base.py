@@ -73,6 +73,10 @@ from vllm.model_executor.models.interfaces import (
     SupportsQuant,
 )
 from vllm.model_executor.models.interfaces_base import VllmModel
+from vllm.model_executor.models.transformers.compressed_attention import (
+    CompressedAttention,
+    get_compressed_attn_cls,
+)
 from vllm.model_executor.models.transformers.fuser import BaseFuser, Fusers
 from vllm.model_executor.models.transformers.fusers import (
     AttentionFuser,
@@ -114,7 +118,6 @@ from vllm.model_executor.parameter import (
     BlockQuantScaleParameter,
     PerTensorScaleParameter,
 )
-from vllm.models.deepseek_v4.attention import CompressedAttention
 from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -1045,11 +1048,7 @@ class Base(
                     f"Layer {layer_idx} uses `{layer_type}` with compressed KV states, "
                     "which the Transformers modeling backend only supports on CUDA."
                 )
-            from vllm.models.deepseek_v4.nvidia.compressed_attention import (
-                select_compressed_attn_cls,
-            )
-
-            return select_compressed_attn_cls(self.vllm_config)
+            return get_compressed_attn_cls(self.vllm_config)
         attn_prefix, attn_fuser = self.attention_fusers[layer_idx]
         if any(isinstance(fuser, MLAFuser) for fuser in self.fusers[attn_prefix]):
             return MLAAttention
