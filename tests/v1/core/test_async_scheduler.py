@@ -649,6 +649,32 @@ def test_kv_pressure_preemption_with_inflight_output(num_spec: int):
         _assert_positions_consistent(req, engine)
 
 
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_long_rope_recomputes_once_past_the_short_factors(num_spec: int):
+    """KV of the short LongRoPE factors serves 32 tokens. The next one recomputes
+    the request once, without hits on the blocks of the short factors."""
+    scheduler = _create_async_pp_scheduler(
+        num_spec, pp_size=1, num_blocks=20, enable_prefix_caching=True
+    )
+    scheduler.long_rope_threshold = 32
+    (request,) = create_requests(
+        1, num_tokens=30, max_tokens=8, ignore_eos=True, long_rope_threshold=32
+    )
+    scheduler.add_request(request)
+    resumed = []
+
+    def record_resumes(step: int, engine: PipelinedEngine):
+        if engine.queue:
+            resumed.extend(r[1:] for r in engine.queue[0][1])
+
+    engine = PipelinedEngine(scheduler, queue_size=2, accept_drafts=lambda *_: 1)
+    engine.run(before_step=record_resumes)
+    assert list(dict.fromkeys(resumed)) == [(30, 0), (33, 0)]
+    assert request.num_preemptions == 1
+    assert list(request.output_token_ids) == engine.emitted["0"][:8]
+    _assert_positions_consistent(request, engine)
+
+
 @pytest.mark.parametrize("pp_size", [1, 3])
 def test_reset_prefix_cache_with_inflight_output_under_kv_pressure(pp_size: int):
     """reset_prefix_cache(reset_running_requests=True) resumes requests in

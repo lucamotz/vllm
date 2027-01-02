@@ -16,6 +16,7 @@
 # limitations under the License.
 """Transformers modeling backend utilities."""
 
+import copy
 import inspect
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -435,6 +436,29 @@ def infer_dynamic_arg_dims(cls: type[nn.Module], dim: int = 0) -> "DynamicArgDim
     return dims
 
 
+class PerTokenLongRope(nn.Module):
+    """Mixed into a Transformers rotary module to pick LongRoPE factors per token.
+
+    `long_rope` is a copy of the module with the long factors. Like native LongRoPE,
+    it serves every token until `LongRopeState` unsets `use_long_rope` and shifts
+    the positions of the requests which need it.
+    """
+
+    long_rope: nn.Module
+    use_long_rope: bool
+    original_max_position_embeddings: int
+
+    def forward(self, x: torch.Tensor, position_ids: torch.Tensor, *args, **kwargs):
+        if self.use_long_rope:
+            return self.long_rope(x, position_ids, *args, **kwargs)
+        original = self.original_max_position_embeddings
+        is_long = position_ids >= original
+        position_ids = torch.where(is_long, position_ids - original, position_ids)
+        short = super().forward(x, position_ids, *args, **kwargs)
+        long = self.long_rope(x, position_ids, *args, **kwargs)
+        return tuple(torch.where(is_long[..., None], *p) for p in zip(long, short))
+
+
 def maybe_disable_dynamic_rope_update(
     model: nn.Module, vllm_config: "VllmConfig"
 ) -> None:
@@ -445,9 +469,9 @@ def maybe_disable_dynamic_rope_update(
     "default" skips it:
 
     - dynamic: where it can never rescale, keeping the `inv_freq` from init
-    - longrope: always, picking the long factors iff `max_model_len` exceeds
-      `original_max_position_embeddings` like native vLLM, since switching per
-      forward would read KV cached under one set with the other
+    - longrope: always, picking the factors per token (see `PerTokenLongRope`) if
+      `max_model_len` exceeds `original_max_position_embeddings`, since a batch
+      mixes sequences which need different ones
     """
     from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
@@ -459,6 +483,7 @@ def maybe_disable_dynamic_rope_update(
             continue
         per_layer = isinstance(rope_type, dict)
         rope_types = dict(rope_type) if per_layer else {None: rope_type}
+        long_rope = None
         for layer_type, value in rope_types.items():
             if value == "dynamic" and dynamic_is_noop:
                 rope_types[layer_type] = "default"
@@ -468,13 +493,21 @@ def maybe_disable_dynamic_rope_update(
                     rope_parameters = rope_parameters[layer_type]
                 original = rope_parameters["original_max_position_embeddings"]
                 if max_model_len > original:
+                    long_rope = long_rope or copy.deepcopy(module)
                     inv_freq, _ = ROPE_INIT_FUNCTIONS["longrope"](
                         module.config, None, seq_len=original + 1, layer_type=layer_type
                     )
                     prefix = f"{layer_type}_" if per_layer else ""
-                    getattr(module, f"{prefix}inv_freq").copy_(inv_freq)
+                    getattr(long_rope, f"{prefix}inv_freq").copy_(inv_freq)
+                    module.original_max_position_embeddings = original
                 rope_types[layer_type] = "default"
         module.rope_type = rope_types if per_layer else rope_types[None]
+        if long_rope is not None:
+            long_rope.rope_type = module.rope_type
+            cls = type(module)
+            module.__class__ = type(cls.__name__, (PerTokenLongRope, cls), {})
+            module.long_rope = long_rope
+            module.use_long_rope = True
 
 
 class _PreambleDone(Exception):

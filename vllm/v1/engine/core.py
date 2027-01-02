@@ -275,12 +275,14 @@ class EngineCore:
                 vllm_config.num_hash_lookahead_tokens,
                 kv_cache_utils.num_prompt_embeds_hash_threads(vllm_config),
             )
-            self.prefix_hash_config = PrefixHashConfig(
-                hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
-                hash_block_size=hash_block_size,
-                none_hash=kv_cache_utils.NONE_HASH,
-                num_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
-            )
+            # Frontends don't know the LongRoPE key of a prompt's blocks.
+            if vllm_config.long_rope_threshold is None:
+                self.prefix_hash_config = PrefixHashConfig(
+                    hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
+                    hash_block_size=hash_block_size,
+                    none_hash=kv_cache_utils.NONE_HASH,
+                    num_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
+                )
 
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
@@ -1355,7 +1357,10 @@ class EngineCore:
         prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
-            request, self.request_block_hasher, frontend_hashes
+            request,
+            self.request_block_hasher,
+            frontend_hashes,
+            self.vllm_config.long_rope_threshold,
         )
         if req.kv_transfer_params:
             validate_transferred_mrope_position_delta(self.vllm_config, req)

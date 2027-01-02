@@ -23,6 +23,7 @@ from pydantic import ConfigDict, Field, model_validator
 import vllm.envs as envs
 from vllm.logger import enable_trace_function_call, init_logger
 from vllm.platforms import current_platform
+from vllm.transformers_utils.config import iter_rope_parameters
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
@@ -697,6 +698,26 @@ class VllmConfig:
         )
         worker_times = self.device_config.device_type == "cuda"
         return frontend_logs and worker_returns_records and worker_times
+
+    @property
+    def long_rope_threshold(self) -> int | None:
+        """Most tokens a request computes with the short LongRoPE factors. A longer
+        one needs the long factors for all its tokens. None if every request uses the
+        same factors."""
+        # Connectors may key KV by its tokens only and mix up the two sets.
+        if self.kv_transfer_config is not None:
+            return None
+        for params in iter_rope_parameters(self.model_config.hf_text_config):
+            if params["rope_type"] != "longrope":
+                continue
+            short, long = (
+                (params[f"{name}_factor"], params.get(f"{name}_mscale"))
+                for name in ("short", "long")
+            )
+            original = params["original_max_position_embeddings"]
+            if short != long and self.model_config.max_model_len > original:
+                return original
+        return None
 
     @property
     def max_concurrent_batches(self) -> int:

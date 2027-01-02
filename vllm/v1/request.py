@@ -85,6 +85,7 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        long_rope_threshold: int | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -243,6 +244,14 @@ class Request:
         # without output (e.g. diffusion with no accepted tokens) stays pending.
         self.pending_spec_decode_steps: list[tuple[int, int, int]] | None = None
 
+        # See VllmConfig.long_rope_threshold.
+        self.long_rope_threshold = long_rope_threshold
+        # Whether the KV is computed with the long LongRoPE factors.
+        self.use_long_rope = (
+            long_rope_threshold is not None
+            and self.num_prompt_tokens > long_rope_threshold
+        )
+
         # Prompt block hashes precomputed by the frontend; the hasher continues
         # from the first block they don't cover. Hidden from the cyclic GC: it
         # only holds bytes, one per block.
@@ -271,6 +280,7 @@ class Request:
         request: EngineCoreRequest,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
         block_hashes: list["BlockHash"] | None = None,
+        long_rope_threshold: int | None = None,
     ) -> "Request":
         return cls(
             request_id=request.request_id,
@@ -294,6 +304,7 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
+            long_rope_threshold=long_rope_threshold,
         )
 
     def append_output_token_ids(
@@ -313,6 +324,22 @@ class Request:
         """Compute block hashes for any new full blocks and append them."""
         if self._block_hasher is not None:
             self.block_hashes.extend(self._block_hasher(self))
+
+    @property
+    def needs_long_rope(self) -> bool:
+        """Whether the sequence outgrew the short LongRoPE factors of its KV."""
+        return (
+            self.long_rope_threshold is not None
+            and not self.use_long_rope
+            and self.num_tokens > self.long_rope_threshold
+        )
+
+    def switch_to_long_rope(self) -> None:
+        """Key the KV to the long factors. Nothing may be computed yet."""
+        self.use_long_rope = True
+        # In place, since KV connectors keep a reference to the list.
+        self.block_hashes.clear()
+        self.update_block_hashes()
 
     def truncate_block_hashes(
         self, hash_block_size: int, num_hash_lookahead_tokens: int

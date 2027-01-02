@@ -28,7 +28,7 @@ from vllm.v1.worker.gpu.model_states.mm_pruning import (
 )
 from vllm.v1.worker.gpu.model_states.prompt_embeds import PromptEmbedsState
 from vllm.v1.worker.gpu.states import RequestState
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, get_long_rope_state
 
 
 class DefaultModelState(ModelState):
@@ -68,6 +68,11 @@ class DefaultModelState(ModelState):
             max_model_len=self.max_model_len,
             device=self.device,
         )
+        self.long_rope_state = None
+        if self.rope_state is None:
+            self.long_rope_state = get_long_rope_state(
+                model, vllm_config.long_rope_threshold, self.max_num_tokens, device
+            )
 
         # Pruner is used for multimodal embedding pruning (EVS).
         self.mm_pruner = maybe_create_mm_pruner(
@@ -224,22 +229,24 @@ class DefaultModelState(ModelState):
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
     ) -> dict[str, torch.Tensor | None]:
-        if self.rope_state is None:
+        rope_state = self.rope_state or self.long_rope_state
+        if rope_state is None:
             return {}  # Common case (1D positions).
 
-        self.rope_state.prepare_positions(
+        rope_state.prepare_positions(
             input_batch.idx_mapping[: input_batch.num_reqs],
             input_batch.query_start_loc,
             req_states.prefill_len.gpu,
             input_batch.positions,
         )
-        positions = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
+        positions = rope_state.get_positions(input_batch.num_tokens_after_padding)
         return {"positions": positions}
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
-        if self.rope_state is None:
+        rope_state = self.rope_state or self.long_rope_state
+        if rope_state is None:
             return {}
-        return {"positions": self.rope_state.get_positions(num_tokens)}
+        return {"positions": rope_state.get_positions(num_tokens)}
 
     def prepare_attn(
         self,

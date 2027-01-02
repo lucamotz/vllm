@@ -20,7 +20,7 @@ from vllm.v1.worker.cpu.model_states.interface import (
 )
 from vllm.v1.worker.cpu.rope import get_rope_state
 from vllm.v1.worker.cpu.states import CPURequestState
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, get_long_rope_state
 
 
 class DefaultModelState(ModelState):
@@ -41,6 +41,11 @@ class DefaultModelState(ModelState):
             max_model_len=self.max_model_len,
             device=self.device,
         )
+        self.long_rope_state = None
+        if self.rope_state is None:
+            self.long_rope_state = get_long_rope_state(
+                model, vllm_config.long_rope_threshold, self.max_num_tokens, device
+            )
         self.mm_pruner = maybe_create_mm_pruner(
             self.model_config, model, self.rope_state, encoder_cache
         )
@@ -121,6 +126,15 @@ class DefaultModelState(ModelState):
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: CPURequestState
     ) -> dict[str, torch.Tensor | None]:
+        num_tokens = input_batch.num_tokens_after_padding
+        if self.long_rope_state is not None:
+            self.long_rope_state.prepare_positions(
+                input_batch.idx_mapping,
+                input_batch.query_start_loc,
+                req_states.prefill_len,
+                input_batch.positions,
+            )
+            return {"positions": self.long_rope_state.get_positions(num_tokens)}
         if self.rope_state is None:
             return {}  # Common case (1D positions).
 
@@ -130,15 +144,15 @@ class DefaultModelState(ModelState):
             req_states.prefill_len,
             req_states.num_computed_tokens,
         )
-        positions = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
-        return {"positions": positions}
+        return {"positions": self.rope_state.get_positions(num_tokens)}
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         model_inputs = {}
         if self.supports_mm_inputs:
             model_inputs["inputs_embeds"] = self.dummy_inputs_embeds(num_tokens)
-        if self.rope_state is not None:
-            model_inputs["positions"] = self.rope_state.get_positions(num_tokens)
+        rope_state = self.rope_state or self.long_rope_state
+        if rope_state is not None:
+            model_inputs["positions"] = rope_state.get_positions(num_tokens)
         return model_inputs
 
     def prepare_attn(

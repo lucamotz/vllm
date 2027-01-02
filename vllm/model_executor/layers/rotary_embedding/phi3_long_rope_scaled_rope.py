@@ -6,11 +6,8 @@ import torch
 import torch.nn as nn
 
 from vllm.config import get_current_vllm_config
-from vllm.logger import init_logger
 
 from .common import rotate_neox
-
-logger = init_logger(__name__)
 
 
 class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
@@ -48,21 +45,11 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         self.short_factor = short_factor
         self.long_factor = long_factor
 
-        # Force long factors if max_model_len (runtime max length) exceeds
-        # original_max_position_embeddings to prevent KV cache invalidation when
-        # sequences cross this threshold during generation
+        # Use the long factors for every sequence if any can exceed
+        # original_max_position_embeddings. `LongRopeState` unsets this to choose
+        # per request: it shifts the positions of long ones to the long rows below.
         max_model_len = get_current_vllm_config().model_config.max_model_len
         self.use_long_rope = max_model_len > original_max_position_embeddings
-        if self.use_long_rope:
-            logger.warning_once(
-                "Using LongRoPE scaling factors. This enables longer "
-                "contexts (%d tokens vs original %d tokens) at the cost of "
-                "some performance degradation for shorter sequences. If "
-                "this is not desired, set `max_model_len` to be at most %d.",
-                max_position_embeddings,
-                original_max_position_embeddings,
-                original_max_position_embeddings,
-            )
 
         scale = self.max_position_embeddings / self.original_max_position_embeddings
         if scale <= 1.0:

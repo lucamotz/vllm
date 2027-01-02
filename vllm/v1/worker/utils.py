@@ -9,10 +9,13 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
+from torch import nn
 
 from vllm.config import CacheConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.utils import extract_layer_index
@@ -1142,6 +1145,61 @@ def get_uniform_decode_token_count(
     ):
         return max_query_len
     return None
+
+
+class LongRopeState:
+    """Picks the short or the long factors of a LongRoPE model per request.
+
+    Requests of more than `original` tokens need the long ones. Their positions are
+    shifted by `original`, which no position of a shorter request reaches, so the
+    rotary modules can tell them apart.
+    """
+
+    def __init__(self, original: int, max_num_tokens: int, device: torch.device):
+        self.original = original
+        self.token_indices = torch.arange(
+            max_num_tokens, dtype=torch.int32, device=device
+        )
+        # Apart from the runner's positions, which also place KV and seed sampling
+        self.positions = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
+
+    def get_positions(self, num_tokens: int) -> torch.Tensor:
+        return self.positions[:num_tokens]
+
+    def prepare_positions(
+        self,
+        idx_mapping: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        prefill_lens: torch.Tensor,
+        input_positions: torch.Tensor,
+    ) -> None:
+        num_tokens = input_positions.shape[0]
+        shifts = (prefill_lens[idx_mapping] > self.original) * self.original
+        # Tokens past the last request are padding, which the extra zero leaves as is
+        request_indices = torch.searchsorted(
+            query_start_loc[1 : idx_mapping.shape[0] + 1],
+            self.token_indices[:num_tokens],
+            right=True,
+        )
+        token_shifts = F.pad(shifts, (0, 1))[request_indices]
+        torch.add(input_positions, token_shifts, out=self.positions[:num_tokens])
+
+
+def get_long_rope_state(
+    model: nn.Module, original: int | None, max_num_tokens: int, device: torch.device
+) -> LongRopeState | None:
+    """Create a LongRopeState if requests of `model` use different factors."""
+    modules = [m for m in model.modules() if hasattr(m, "use_long_rope")]
+    # Other RoPE layers would read a shifted position as the position itself
+    if (
+        original is None
+        or not modules
+        or any(isinstance(m, RotaryEmbeddingBase) for m in model.modules())
+    ):
+        return None
+    for module in modules:
+        module.use_long_rope = False
+    return LongRopeState(original, max_num_tokens, device)
 
 
 @dataclass(slots=True)

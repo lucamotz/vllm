@@ -785,8 +785,8 @@ def generate_block_hash_extra_keys(
     request: Request, start_token_idx: int, end_token_idx: int, start_mm_idx: int
 ) -> tuple[tuple[Any, ...] | None, int]:
     """Generate extra keys for the block hash. The extra keys can come from
-    the multi-modal inputs, request specific metadata (e.g., LoRA names), and
-    hashed data from prompt embeddings.
+    the multi-modal inputs, request specific metadata (e.g., LoRA names), hashed
+    data from prompt embeddings, and the LongRoPE factors.
 
     Args:
         request: The request object.
@@ -811,9 +811,18 @@ def generate_block_hash_extra_keys(
     prompt_embeds_keys = _gen_prompt_embeds_extra_hash_keys(
         request, start_token_idx, end_token_idx
     )
+    long_rope_keys = (
+        [("long_rope", "long_factor" if request.use_long_rope else "short_factor")]
+        if start_token_idx == 0 and request.long_rope_threshold is not None
+        else []
+    )
 
     extra_keys: list[Any] = (
-        lora_extra_keys + mm_extra_keys + cache_salt_keys + prompt_embeds_keys
+        lora_extra_keys
+        + mm_extra_keys
+        + cache_salt_keys
+        + prompt_embeds_keys
+        + long_rope_keys
     )
 
     if not extra_keys:

@@ -164,6 +164,7 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
         self.max_model_len = vllm_config.model_config.max_model_len
+        self.long_rope_threshold = vllm_config.long_rope_threshold
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
             and self.kv_events_config.enable_kv_cache_events
@@ -875,6 +876,9 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
+        if self.long_rope_threshold is not None and token_budget > 0:
+            self._preempt_for_long_rope(scheduled_timestamp)
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -922,9 +926,7 @@ class Scheduler(SchedulerInterface):
             # This is necessary when using spec decoding.
             num_new_tokens = min(
                 num_new_tokens,
-                self.max_model_len
-                - request.num_computed_tokens
-                - self.num_sampled_tokens_per_step,
+                self._max_computed_tokens(request) - request.num_computed_tokens,
             )
 
             # Apply Mamba alignment before encoder caps.
@@ -1266,6 +1268,13 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
+                if request.needs_long_rope:
+                    if request_id in self.reset_preempted_req_ids:
+                        # KV connectors can still store the freed KV in this step,
+                        # under the hashes of the short factors.
+                        break
+                    request.switch_to_long_rope()
+
                 # Check that adding the request still respects the max_loras constraint.
                 if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
@@ -1531,10 +1540,8 @@ class Scheduler(SchedulerInterface):
                         padded_num_tokens = 1 + self.num_spec_tokens
                         # Pad only when there is room for the sampled token(s).
                         if (
-                            num_computed_tokens
-                            + padded_num_tokens
-                            + self.num_sampled_tokens_per_step
-                            <= self.max_model_len
+                            num_computed_tokens + padded_num_tokens
+                            <= self._max_computed_tokens(request)
                         ):
                             if padded_num_tokens > request_token_budget:
                                 # Prefer to not schedule than schedule un-padded.
@@ -2105,6 +2112,39 @@ class Scheduler(SchedulerInterface):
     def _connector_allows_preemption(self, request: Request) -> bool:
         return self.connector is None or self.connector.can_preempt(request.request_id)
 
+    def _max_computed_tokens(self, request: Request) -> int:
+        """Most tokens the request can compute with the KV it has."""
+        limit = self.max_model_len - self.num_sampled_tokens_per_step
+        if self.long_rope_threshold is not None and not request.use_long_rope:
+            limit = min(limit, self.long_rope_threshold)
+        return limit
+
+    def _preempt_for_long_rope(self, timestamp: float) -> None:
+        """Preempt the running requests that outgrew the short LongRoPE factors, to
+        recompute their KV with the long ones."""
+        # In-flight output can still finish a request.
+        requests = [
+            r for r in self.running if r.needs_long_rope and not r.num_in_flight_tokens
+        ]
+        if requests:
+            self.running = remove_all(self.running, set(requests))
+            # Reversed to keep their order in the waiting queue.
+            for request in reversed(requests):
+                self._preempt_request(request, timestamp)
+
+    def _drop_computed_tokens(self, request: Request) -> None:
+        """Free all the request holds for its computed tokens."""
+        if self.aux_output_connector is not None:
+            self.aux_output_connector.request_finished(request)
+        self._free_request_blocks(request)
+        self.encoder_cache_manager.free(request)
+        self._pending_encoder_input_ids.pop(request.request_id, None)
+        self._inflight_prefills.discard(request)
+        self._unreserve_parked(request)
+        self._set_kv_fetch_stage(request, None)
+        request.num_computed_tokens = 0
+        self.reset_preempted_req_ids.add(request.request_id)
+
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
     ) -> None:
@@ -2121,16 +2161,8 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
-        if self.aux_output_connector is not None:
-            self.aux_output_connector.request_finished(request)
-        self._free_request_blocks(request)
-        self.encoder_cache_manager.free(request)
-        self._pending_encoder_input_ids.pop(request.request_id, None)
-        self._inflight_prefills.discard(request)
-        self._unreserve_parked(request)
-        self._set_kv_fetch_stage(request, None)
+        self._drop_computed_tokens(request)
         request.status = RequestStatus.PREEMPTED
-        request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
@@ -2153,7 +2185,6 @@ class Scheduler(SchedulerInterface):
 
         # Put the request back to the waiting queue.
         self.waiting.prepend_request(request)
-        self.reset_preempted_req_ids.add(request.request_id)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         # Advance the number of computed tokens for the request AFTER
@@ -2249,6 +2280,9 @@ class Scheduler(SchedulerInterface):
         session.sampling_params = update.sampling_params
         session.prefix_cache_hit_limit = session.get_prefix_cache_hit_limit()
         session.max_tokens = update.max_tokens
+        if session.needs_long_rope and session.num_computed_tokens:
+            # The new input needs the earlier turns recomputed.
+            self._drop_computed_tokens(session)
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
